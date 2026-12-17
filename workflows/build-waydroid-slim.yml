@@ -1,0 +1,101 @@
+name: Build Slim Waydroid Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      headroom_mb:
+        description: "Extra free space (MB) inside repacked ext4 images"
+        required: false
+        default: "96"
+
+jobs:
+  build-slim-images:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs unzip jq curl file android-sdk-libsparse-utils
+
+      - name: Validate profile JSON
+        run: |
+          set -euo pipefail
+          jq empty profiles/whatsapp_minimal.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test and build waydroid-slim
+        run: |
+          set -euo pipefail
+          cargo test
+          cargo build --release
+
+      - name: Download official Waydroid VANILLA system and MAINLINE vendor images
+        run: |
+          set -euo pipefail
+          mkdir -p downloads/system_raw downloads/vendor_raw
+
+          SYS_URL=$(curl -fsSL https://ota.waydro.id/system/lineage/waydroid_x86_64/VANILLA.json | jq -r '.response[0].url // .response[0].URL // empty')
+          VEN_URL=$(curl -fsSL https://ota.waydro.id/vendor/waydroid_x86_64/MAINLINE.json | jq -r '.response[0].url // .response[0].URL // empty')
+
+          if [ -z "$SYS_URL" ] || [ -z "$VEN_URL" ]; then
+            echo "ERROR: Failed to resolve official Waydroid OTA image URLs." >&2
+            exit 1
+          fi
+
+          echo "Downloading system: $SYS_URL"
+          curl -fL "$SYS_URL" -o downloads/system.zip
+          echo "Downloading vendor: $VEN_URL"
+          curl -fL "$VEN_URL" -o downloads/vendor.zip
+
+          unzip -o downloads/system.zip -d downloads/system_raw
+          unzip -o downloads/vendor.zip -d downloads/vendor_raw
+
+          SYS_IMG=$(find downloads/system_raw -type f -name '*.img' | head -n 1)
+          VEN_IMG=$(find downloads/vendor_raw -type f -name '*.img' | head -n 1)
+
+          if [ -z "$SYS_IMG" ] || [ -z "$VEN_IMG" ]; then
+            echo "ERROR: Could not find .img files inside downloaded archives." >&2
+            exit 1
+          fi
+
+          # Convert Android sparse images to raw ext4 if needed
+          if file "$SYS_IMG" | grep -qi "Android sparse image"; then
+            simg2img "$SYS_IMG" downloads/system.raw.img
+            SYS_IMG="downloads/system.raw.img"
+          fi
+          if file "$VEN_IMG" | grep -qi "Android sparse image"; then
+            simg2img "$VEN_IMG" downloads/vendor.raw.img
+            VEN_IMG="downloads/vendor.raw.img"
+          fi
+
+          echo "SYS_IMG=$SYS_IMG" >> "$GITHUB_ENV"
+          echo "VEN_IMG=$VEN_IMG" >> "$GITHUB_ENV"
+
+      - name: Strip and repack system.img and vendor.img
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sudo ./target/release/waydroid-slim \
+            --system-img "$SYS_IMG" \
+            --vendor-img "$VEN_IMG" \
+            --profile profiles/whatsapp_minimal.json \
+            --out-dir out \
+            --headroom-mb "${{ github.event.inputs.headroom_mb || '96' }}"
+          sudo chown -R "$USER:$USER" out
+          ls -lh out/
+
+      - name: Upload slimmed Waydroid images
+        uses: actions/upload-artifact@v4
+        with:
+          name: waydroid-whatsapp-minimal-x86_64
+          path: |
+            out/system.img
+            out/vendor.img
+            out/slim-report.json
+          retention-days: 14
